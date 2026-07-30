@@ -1,0 +1,184 @@
+# AI-SDLC Gate — Layer 1: deterministic, fail-closed, parallel.
+#
+# Philosophy (Yegge, ZFC): CI is a thin, deterministic receipt printer.
+# Intelligence lives in the model — Layer 2 (sheriff.yml), gated behind this.
+#
+# WHY THIS IS A REUSABLE WORKFLOW
+#   The predecessor was copy-pasted into four repos. Every improvement had to be
+#   applied four times, and never was. Callers now drop to a five-line file and
+#   improvements ship to all consumers at once.
+#
+# ⚠ THE CALLER'S JOB MUST BE NAMED `gate`
+#   With workflow_call, the status-check name GitHub records is the CALLER's job
+#   name, not anything in here. Repos with branch protection requiring a check
+#   called `gate` will silently stop being protected if the caller names its job
+#   something else. See examples/caller.yml.
+#
+# SPEED (the reason this is not slow)
+#   Jobs run in PARALLEL — the predecessor ran six checks as sequential steps in
+#   one job, the slowest possible arrangement. Wall-clock is now the slowest
+#   single check, not the sum. Plus dependency caching and cancel-in-progress.
+#   Budget: <90s on a warm cache.
+
+name: AI-SDLC Gate
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: 'python | node | rust | go | auto'
+        type: string
+        default: auto
+      test-command:
+        description: 'Override the auto-detected test command. Empty = auto.'
+        type: string
+        default: ''
+      lint-command:
+        description: 'Override the auto-detected lint command. Empty = auto.'
+        type: string
+        default: ''
+      skip-tests:
+        description: 'Escape hatch. Using it is logged loudly in the summary.'
+        type: boolean
+        default: false
+      secret-scan-path:
+        description: 'Root for the secret sweep. Default is the whole repo.'
+        type: string
+        default: '.'
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: 'Adjudicates secret candidates. Absent = fail closed.'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ── Detect once, reuse everywhere ──────────────────────────────────
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      language: ${{ steps.d.outputs.language }}
+      test_cmd: ${{ steps.d.outputs.test_cmd }}
+      lint_cmd: ${{ steps.d.outputs.lint_cmd }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: d
+        env:
+          IN_LANG: ${{ inputs.language }}
+          IN_TEST: ${{ inputs.test-command }}
+          IN_LINT: ${{ inputs.lint-command }}
+        run: bash "$GITHUB_ACTION_PATH/scripts/detect-stack.sh" 2>/dev/null
+          || bash scripts/detect-stack.sh
+
+  # ── Tests. The predecessor had none. This is the headline fix. ─────
+  tests:
+    needs: detect
+    if: ${{ !inputs.skip-tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        if: needs.detect.outputs.language == 'python'
+        with: { python-version: '3.12', cache: 'pip' }
+      - uses: actions/setup-node@v4
+        if: needs.detect.outputs.language == 'node'
+        with: { node-version: '20', cache: 'npm' }
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect.outputs.language == 'rust'
+      - uses: Swatinem/rust-cache@v2
+        if: needs.detect.outputs.language == 'rust'
+      - uses: actions/setup-go@v5
+        if: needs.detect.outputs.language == 'go'
+        with: { go-version: 'stable', cache: true }
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          CMD='${{ needs.detect.outputs.test_cmd }}'
+          if [ -z "$CMD" ]; then
+            echo "::error::No test command detected and none supplied."
+            echo "A gate that never runs the suite is a smoke test wearing a"
+            echo "gate's name. Set test-command, or set skip-tests: true and"
+            echo "own that decision explicitly."
+            exit 1
+          fi
+          echo "→ $CMD"
+          eval "$CMD"
+
+  skipped-tests-notice:
+    if: ${{ inputs.skip-tests }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "### ⚠ Tests were skipped" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`skip-tests: true\` was set for this run. This gate did not" >> "$GITHUB_STEP_SUMMARY"
+          echo "verify behaviour — only that the code parses." >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Lint. BLOCKING. Gates block, never warn. ───────────────────────
+  lint:
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        if: needs.detect.outputs.language == 'python'
+        with: { python-version: '3.12', cache: 'pip' }
+      - uses: actions/setup-node@v4
+        if: needs.detect.outputs.language == 'node'
+        with: { node-version: '20', cache: 'npm' }
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect.outputs.language == 'rust'
+        with: { components: clippy }
+      - uses: actions/setup-go@v5
+        if: needs.detect.outputs.language == 'go'
+        with: { go-version: 'stable', cache: true }
+      - name: Lint
+        run: |
+          set -euo pipefail
+          CMD='${{ needs.detect.outputs.lint_cmd }}'
+          [ -z "$CMD" ] && { echo "no linter detected — skipping"; exit 0; }
+          echo "→ $CMD"
+          eval "$CMD"   # no '|| true'. A warning nobody is blocked by is a
+                        # warning nobody reads.
+
+  # ── Secrets: regex GATHERS, a model JUDGES. Fail closed. ───────────
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Gather candidates
+        id: gather
+        run: bash scripts/gather-secret-candidates.sh "${{ inputs.secret-scan-path }}"
+      - name: Adjudicate
+        if: steps.gather.outputs.count != '0'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: bash scripts/adjudicate-secrets.sh candidates.jsonl
+
+  # ── The single required check. Name YOUR caller job `gate`. ────────
+  summary:
+    needs: [tests, lint, secrets]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate
+        run: |
+          set -euo pipefail
+          t='${{ needs.tests.result }}'; l='${{ needs.lint.result }}'; s='${{ needs.secrets.result }}'
+          echo "| check | result |"           >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|"                     >> "$GITHUB_STEP_SUMMARY"
+          echo "| tests | $t |"                >> "$GITHUB_STEP_SUMMARY"
+          echo "| lint | $l |"                 >> "$GITHUB_STEP_SUMMARY"
+          echo "| secrets | $s |"              >> "$GITHUB_STEP_SUMMARY"
+          for r in "$t" "$l" "$s"; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "::error::gate failed"; exit 1 ;;
+            esac
+          done
+          echo "gate: green"

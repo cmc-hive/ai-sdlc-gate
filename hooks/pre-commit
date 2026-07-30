@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# pre-commit — the cheap deterministic checks, locally, before a commit exists.
+#
+# Budget: <1s. Staged files only, never the whole tree.
+#
+# WHY LOCAL
+#   Emanuel's stack is preventive, not detective: DCG blocks a destructive
+#   command at the moment of action, in milliseconds. A PR gate cannot do that.
+#   In a repo where dozens of agents commit, PR-time is very late — so the
+#   cheap checks belong here, and CI keeps only what needs a clean environment.
+#
+# This hook NEVER calls a model. It blocks on secret CANDIDATES and tells you
+# how to adjudicate. Locally, a two-second false block is cheaper than a
+# round-trip; in CI the model does the judging.
+#
+# Bypass with `git commit --no-verify` when you must. That is a deliberate act
+# and it is visible in your shell history, which is the point.
+set -euo pipefail
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+
+fail=0
+
+# ── secret candidates (regex gathers; it does not decide) ───────────
+PAT='AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+hits=""
+while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  if h=$(grep -nE "$PAT" -- "$f" 2>/dev/null); then
+    hits="${hits}${f}:${h}"$'\n'
+  fi
+done <<< "$staged"
+
+if [ -n "$hits" ]; then
+  echo "✗ possible secret in staged changes:"
+  printf '%s' "$hits" | cut -c1-160 | sed 's/^/    /'
+  echo "  If these are placeholders or fixtures, adjudicate:"
+  echo "    scripts/gather-secret-candidates.sh . && scripts/adjudicate-secrets.sh candidates.jsonl"
+  echo "  Or bypass deliberately: git commit --no-verify"
+  fail=1
+fi
+
+# ── syntax only. Type-checking and linting are CI's job. ────────────
+while IFS= read -r f; do
+  case "$f" in
+    *.py) python3 -m py_compile "$f" 2>/dev/null || { echo "✗ syntax: $f"; fail=1; } ;;
+    *.sh) bash -n "$f"            2>/dev/null || { echo "✗ syntax: $f"; fail=1; } ;;
+    *.json) python3 -c "import json,sys;json.load(open(sys.argv[1]))" "$f" 2>/dev/null \
+              || { echo "✗ invalid JSON: $f"; fail=1; } ;;
+  esac
+done <<< "$staged"
+
+[ "$fail" -eq 0 ] && echo "pre-commit: clean"
+exit "$fail"

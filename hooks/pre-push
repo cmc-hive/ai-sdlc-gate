@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# pre-push — run the tests that the push is about to make someone else's problem.
+#
+# Budget: <15s. Scoped to what changed against the upstream branch, not the
+# whole suite — a hook that takes two minutes gets disabled within a week, and
+# then you have neither the hook nor the tests.
+#
+# CI still runs the full suite. This catches the obvious break before it costs
+# a round-trip through the queue.
+set -euo pipefail
+
+base="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo '')"
+range="${base:+$base..HEAD}"
+changed=$(git diff --name-only ${range:-HEAD~1..HEAD} 2>/dev/null || true)
+[ -z "$changed" ] && exit 0
+
+# Docs-only pushes have nothing to test.
+if ! printf '%s\n' "$changed" | grep -qvE '\.(md|txt|rst|adoc)$'; then
+  echo "pre-push: docs-only, skipping tests"
+  exit 0
+fi
+
+run() { echo "→ $*"; timeout 120 bash -c "$*"; }
+
+if   [ -f Cargo.toml ]; then run 'cargo test --workspace --quiet'
+elif [ -f go.mod ];      then run 'go test ./...'
+elif [ -f package.json ] && grep -q '"test"' package.json; then run 'npm test --silent'
+elif [ -f pyproject.toml ] || [ -d tests ]; then
+  files=$(printf '%s\n' "$changed" | grep -E '^tests/.*\.py$' | tr '\n' ' ' || true)
+  run "python -m pytest -q ${files:-tests}"
+else
+  echo "pre-push: no test command detected — CI will still run"
+  exit 0
+fi
+
+echo "pre-push: green"

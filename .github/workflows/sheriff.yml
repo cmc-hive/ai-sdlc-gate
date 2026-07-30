@@ -1,0 +1,107 @@
+# Sheriff — Layer 2: contextual review, gated behind Layer 1.
+#
+# Runs only after the deterministic gate is green, so no model call is ever
+# spent on code that does not compile.
+#
+# THREE FIXES OVER THE PREDECESSOR
+#   1. Authorization comes from a GitHub TEAM, not a hardcoded username. The
+#      old `if: contains(fromJSON('["cmc-veup"]'), ...)` meant a PR from anyone
+#      else on the team SILENTLY SKIPPED REVIEW — a gate that quietly does
+#      nothing is worse than no gate.
+#   2. The verdict is a structured tool call, not `VERDICT: APPROVE` parsed out
+#      of prose. Keyword-matching model output is the canonical ZFC violation.
+#   3. Findings are adversarially verified: N independent skeptics per finding,
+#      majority to block. Cost is proportional to FINDINGS, not files — zero
+#      findings costs zero extra calls, which is the common case.
+#
+# RISK TIERING (the other half of "not slow")
+#   Docs-only diffs skip review entirely. Small diffs use a cheap model. Only
+#   large or risky diffs pay for the expensive one.
+
+name: Sheriff Review
+
+on:
+  workflow_call:
+    inputs:
+      reviewers-team:
+        description: 'GitHub team slug whose members get reviewed. Preferred.'
+        type: string
+        default: ''
+      reviewers:
+        description: 'Comma-separated logins. Fallback when no team is set.'
+        type: string
+        default: ''
+      skeptics:
+        description: 'Independent verifiers per finding. Majority blocks.'
+        type: number
+        default: 3
+      max-diff-bytes:
+        type: number
+        default: 100000
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+
+permissions:
+  pull-requests: write
+  contents: read
+  checks: read
+
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      allowed: ${{ steps.a.outputs.allowed }}
+    steps:
+      - id: a
+        uses: actions/github-script@v7
+        env:
+          TEAM: ${{ inputs.reviewers-team }}
+          LIST: ${{ inputs.reviewers }}
+        with:
+          script: |
+            const user = context.payload.pull_request.user.login;
+            const team = process.env.TEAM, list = process.env.LIST;
+            if (team) {
+              try {
+                await github.rest.teams.getMembershipForUserInOrg({
+                  org: context.repo.owner, team_slug: team, username: user });
+                core.setOutput('allowed', 'true');
+                core.info(`${user} is in @${context.repo.owner}/${team}`);
+                return;
+              } catch (e) {
+                core.info(`${user} not in @${context.repo.owner}/${team}`);
+                core.setOutput('allowed', 'false');
+                return;
+              }
+            }
+            if (list) {
+              const ok = list.split(',').map(s => s.trim()).includes(user);
+              core.setOutput('allowed', ok ? 'true' : 'false');
+              if (!ok) core.info(`${user} not in the configured reviewer list`);
+              return;
+            }
+            // Neither configured: review everyone rather than silently nobody.
+            core.warning('No reviewers-team or reviewers set — reviewing all PRs.');
+            core.setOutput('allowed', 'true');
+
+  review:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          SKEPTICS: ${{ inputs.skeptics }}
+          MAX_DIFF_BYTES: ${{ inputs.max-diff-bytes }}
+        run: python3 scripts/review.py

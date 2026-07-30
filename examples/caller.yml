@@ -1,0 +1,42 @@
+# Copy this to .github/workflows/gate.yml in a consuming repo.
+#
+# ⚠ THE JOB MUST BE NAMED `gate`
+#   With a reusable workflow, the status check GitHub records is named after
+#   THIS job — nothing inside the reusable workflow. Repos whose branch
+#   protection requires a check called `gate` will silently lose that
+#   protection if you rename this job. Renaming it is a protection change.
+
+name: AI-SDLC Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Supersede in-flight runs on the same ref. Nobody needs the results of a
+# commit that has already been replaced.
+concurrency:
+  group: gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:                                    # <- the required check name
+    uses: cmc-veup/ai-sdlc-gate/.github/workflows/gate.yml@v1
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    # Everything below is optional — the stack is auto-detected.
+    # with:
+    #   language: python
+    #   test-command: 'python -m pytest -q'
+    #   lint-command: 'ruff check .'
+
+  sheriff:
+    needs: gate                            # no model call on code that fails
+    uses: cmc-veup/ai-sdlc-gate/.github/workflows/sheriff.yml@v1
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    with:
+      reviewers-team: engineering          # a TEAM, never a hardcoded login —
+                                           # otherwise PRs from everyone else
+                                           # silently skip review
