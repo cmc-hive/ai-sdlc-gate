@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   gate:                                    # <- the required check name
-    uses: justakeyboardbetweenus/ai-sdlc-gate/.github/workflows/gate.yml@v1
+    uses: cmc-hive/ai-sdlc-gate/.github/workflows/gate.yml@v1
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     # Everything below is optional — the stack is auto-detected.
@@ -33,7 +33,7 @@ jobs:
 
   sheriff:
     needs: gate                            # no model call on code that fails
-    uses: justakeyboardbetweenus/ai-sdlc-gate/.github/workflows/sheriff.yml@v1
+    uses: cmc-hive/ai-sdlc-gate/.github/workflows/sheriff.yml@v1
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     with:

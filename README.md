@@ -31,13 +31,13 @@ In the consuming repo, `.github/workflows/gate.yml`:
 ```yaml
 jobs:
   gate:                                    # the job MUST be named `gate`
-    uses: justakeyboardbetweenus/ai-sdlc-gate/.github/workflows/gate.yml@v1
+    uses: cmc-hive/ai-sdlc-gate/.github/workflows/gate.yml@v1
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
   sheriff:
     needs: gate
-    uses: justakeyboardbetweenus/ai-sdlc-gate/.github/workflows/sheriff.yml@v1
+    uses: cmc-hive/ai-sdlc-gate/.github/workflows/sheriff.yml@v1
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     with:
@@ -47,7 +47,7 @@ jobs:
 Then the local half, once per clone:
 
 ```bash
-git clone https://github.com/justakeyboardbetweenus/ai-sdlc-gate ~/tools/ai-sdlc-gate
+git clone https://github.com/cmc-hive/ai-sdlc-gate ~/tools/ai-sdlc-gate
 ~/tools/ai-sdlc-gate/hooks/install.sh .
 ```
 
